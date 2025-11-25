@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <title>Realtime Speech Translation</title>
+</head>
+<body>
+  <h2> 日本語 → 英語（押して話すタイプ）</h2>
+  <button id="start">接続開始</button>
+  <button id="stop">接続停止</button>
+  <button id="speak">話す（押している間）</button>
+
+  <script>
+    // ============================
+    // 設定（Cloudflare Worker の URL）
+    // ============================
+    const WORKER_URL = "wss://XXXXXXXX.workers.dev";
+
+    // ============================
+    // グローバル変数
+    // ============================
+    let ws;             // WebSocket
+    let audioCtx;       // マイク録音用 AudioContext
+    let processor;      // ScriptProcessorNode（録音）
+    let source;         // マイク入力
+    let silentGain;     // 無音の GainNode（自声ミュート）
+    let hasAudio = false; // 空の音声を送るとOpenAI側でエラーになるので、空だった場合は送らない仕様とするため
+
+    // 「今生成中のレスポンスID」（途中でキャンセルしたいとき用）
+    let currentResponseId = null;
+
+    // 出力用（英語音声の再生）
+    // ブラウザの“音声処理のエンジン（AudioContext）”を作るためのおまじない
+    const outCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+    // チャンクを順番に再生するためのタイマー
+    // 発話の順番にくっつけて1本の英語にするための再生位置のメモ
+    let playbackTime = outCtx.currentTime;
+
+    // 再生中の AudioBufferSourceNode を全部持っておく
+    // → ユーザーが話し始めたら全部 stop() して「割り込み」できるようにする
+    let playingSources = [];
+
+    // ============================
+    // 接続開始
+    // ============================
+    document.getElementById("start").onclick = () => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        // 複数接続があると、複数のWebSocketから同じような音が二重再生されてしまうため
+        alert("すでに接続中です。");
+        return;
+      }
+
+      ws = new WebSocket(WORKER_URL);
+
+      ws.onopen = () => {
+        console.log("WS 接続完了");
+
+        // ============================
+        // Realtime API のセッション設定
+        // ============================
+        // 「この接続では、こういうふうに振る舞ってね」という
+        // 初期設定をサーバー側に伝えるメッセージ。
+        ws.send(JSON.stringify({
+          type: "session.update",
+          session: {
+            // ▼ modalities
+            // このセッションで「何を扱うか」を指定する。
+            // "audio" : 音声（マイク入力／音声出力）を使う
+            // "text"  : テキストも使う（※今回は主に音声だが、ログや将来拡張のためにON）
+            //
+            // ここに "audio" がないと、音声の送受信が有効にならないので必須。
+            modalities: ["audio", "text"],
+
+            // ▼ input_audio_format
+            // クライアント（ブラウザ） → OpenAI に送る音声のフォーマット。
+            // 今回は「16bit PCM、サンプルレート 24kHz」を意味する "pcm16" を指定。
+            // （マイク側 AudioContext も sampleRate: 24000 に合わせている）
+            input_audio_format: "pcm16",
+
+            // ▼ output_audio_format
+            // OpenAI → クライアント（ブラウザ）に返してほしい音声のフォーマット。
+            // これも "pcm16" にしておくことで、
+            // 受け取ったバイト列をそのまま Int16 → Float32 に変換して再生できる。
+            output_audio_format: "pcm16",
+
+            // ▼ voice
+            // どの音声の声色を使うか。
+            voice: "alloy",
+
+            // ▼ instructions
+            // 「このセッションでのAIの役割・振る舞い」を文章で指定する。
+            instructions: `
+              あなたはマクドナルドのレジ担当者です。マクドナルドで働いています。
+              マクドナルドのメニューを参考にお客様の注文を丁寧にオーダーをとってください。
+              最後に注文内容を短く復唱して確認をとってくださいね。
+            `.trim(),
+
+            // ▼ turn_detection
+            // 「話し終わりを誰が判断するか」の設定。
+            // null にすると「押して話す」方式（クライアント側で commit / response.create）になる。
+            turn_detection: null
+          }
+        }));
+
+        // ブラウザの自動再生制限対策：
+        // ユーザー操作に紐づけて outCtx を resume しておく。
+        outCtx.resume().catch(console.error);
+      };
+
+      ws.onerror = (e) => console.error("WS エラー:", e);
+
+      ws.onclose = () => {
+        console.log("WS 切断");
+        ws = null;
+      };
+
+      // ============================
+      // サーバーからメッセージを受信
+      // ============================
+      ws.onmessage = (msg) => {
+        if (typeof msg.data !== "string") return;
+
+        let data;
+        try { data = JSON.parse(msg.data); }
+        catch { return; }
+
+        // ▼ エラー処理
+        if (data.type === "error") {
+          const err = data.error || {};
+          // response.cancel_not_active は「キャンセルするものがなかっただけ」なので無視してOK
+          if (err.code === "response_cancel_not_active") {
+            console.log("⚠ response.cancel を送ったが、アクティブなレスポンスはなかった（無視してOK）");
+            return;
+          }
+          console.error("OpenAI エラー:", err);
+          return;
+        }
+
+        // 新しいレスポンス開始 → 再生位置リセット & レスポンスIDを保持
+        // （新しい料理の注文が通ったので、皿を「今ここ」に並べ始めるイメージ）
+        if (data.type === "response.created") {
+          playbackTime = outCtx.currentTime;
+          if (data.response && data.response.id) {
+            currentResponseId = data.response.id;
+          } else {
+            currentResponseId = null;
+          }
+        }
+
+        // レスポンスが完了したらIDをクリア（念のため）
+        if (data.type === "response.completed" || data.type === "response.failed") {
+          currentResponseId = null;
+        }
+
+        // 音声チャンクを受信したら再生
+        // （料理の一皿一皿が届くので、それを順番にテーブルに並べていくイメージ）
+        if (data.type === "response.audio.delta" ||
+            data.type === "response.output_audio.delta") {
+
+          const chunk = data.delta || data.audio;
+          if (chunk) {
+            playPcm16Chunk(chunk);
+          }
+        }
+      };
+    };
+
+    // ============================
+    // 接続停止
+    // ============================
+    document.getElementById("stop").onclick = () => {
+      stopRecordingNodes();
+      stopAllPlayingAudio();
+      if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+      ws = null;
+      currentResponseId = null;
+    };
+
+    // ============================
+    // 録音開始（押した瞬間）
+    // ============================
+    document.getElementById("speak").onmousedown = async () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        alert("先に『接続開始』を押してください。");
+        return;
+      }
+
+      // ★ ここが「割り込み」のポイント ★
+      // 1) 今しゃべっている機械の音声を全部止める
+      stopAllPlayingAudio();
+
+      // 2) もしレスポンス生成中なら「もういいです」とキャンセルする
+      if (currentResponseId) {
+        try {
+          // ★ response.cancel は追加パラメータなしで送る
+          ws.send(JSON.stringify({
+            type: "response.cancel"
+          }));
+        } catch (e) {
+          console.warn("response.cancel 送信エラー:", e);
+        }
+        currentResponseId = null;
+      }
+
+
+      hasAudio = false;
+
+      // 録音用の AudioContext（24kHz）
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)({
+        sampleRate: 24000,
+      });
+      await audioCtx.resume();
+
+      // マイクストリーム取得
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      source = audioCtx.createMediaStreamSource(stream);
+
+      // ScriptProcessor（古い方式だが簡単なのでこれを使う）
+      processor = audioCtx.createScriptProcessor(2048, 1, 1);
+
+      // 音声が入ったら毎回呼ばれる
+      processor.onaudioprocess = (e) => {
+        const float32 = e.inputBuffer.getChannelData(0);
+        const pcm16 = floatToPCM16(float32);
+        const base64 = arrayBufferToBase64(pcm16.buffer);
+
+        // OpenAI に送信
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: "input_audio_buffer.append",
+            audio: base64
+          }));
+          hasAudio = true;
+        }
+      };
+
+      // 自分の声は出したくないので「無音」で接続だけする
+      // スピーカーには絶対に流さない。これないと、自分の音声と相手の音声が二重に聞こえる
+      // でも録音処理（append）はちゃんと動く
+      silentGain = audioCtx.createGain();
+      silentGain.gain.value = 0;
+
+      source.connect(processor);
+      processor.connect(silentGain);
+      silentGain.connect(audioCtx.destination);
+    };
+
+    // ============================
+    // 録音終了（離した瞬間）
+    // ============================
+    document.getElementById("speak").onmouseup = () => {
+      stopRecordingNodes();
+
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (!hasAudio) return;
+
+      // この録音ブロックを確定
+      ws.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+
+      // 翻訳結果を要求
+      ws.send(JSON.stringify({
+        type: "response.create",
+        response: {}
+      }));
+
+      // 次のレスポンス用に再生タイミングリセット
+      playbackTime = outCtx.currentTime;
+
+      hasAudio = false;
+    };
+
+    // ============================
+    // マイク用ノードの後処理
+    // ============================
+    function stopRecordingNodes() {
+      if (processor) processor.disconnect();
+      if (source) source.disconnect();
+      if (silentGain) silentGain.disconnect();
+
+      processor = null;
+      source = null;
+      silentGain = null;
+
+      if (audioCtx && audioCtx.state !== "closed") audioCtx.close();
+      audioCtx = null;
+    }
+
+    // ============================
+    // 再生中の音声をすべて止める（割り込み用）
+    // ============================
+    function stopAllPlayingAudio() {
+      for (const src of playingSources) {
+        try {
+          src.stop();
+        } catch (e) {
+          // すでに止まっている場合などは無視
+        }
+      }
+      playingSources = [];
+      // 次の音声は「今」から再生スタート
+      playbackTime = outCtx.currentTime;
+    }
+
+    // ============================
+    // 受信した PCM16 音声を「順番に」再生
+    // ============================
+    async function playPcm16Chunk(base64Audio) {
+      try {
+        if (outCtx.state === "suspended") await outCtx.resume();
+
+        // Base64 → バイト列
+        const binary = atob(base64Audio);
+        const buffer = new ArrayBuffer(binary.length);
+        const bytes = new Uint8Array(buffer);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+
+        const pcm16 = new Int16Array(buffer);
+
+        // Int16 → Float32 の AudioBuffer
+        const sampleRate = 24000;
+        const audioBuffer = outCtx.createBuffer(1, pcm16.length, sampleRate);
+        const channel = audioBuffer.getChannelData(0);
+        for (let i = 0; i < pcm16.length; i++) {
+          channel[i] = pcm16[i] / 0x8000;
+        }
+
+        const src = outCtx.createBufferSource();
+        src.buffer = audioBuffer;
+        src.connect(outCtx.destination);
+
+        // ★ 再生中リストに登録（割り込み時に stop() するため）
+        playingSources.push(src);
+        src.onended = () => {
+          const idx = playingSources.indexOf(src);
+          if (idx >= 0) playingSources.splice(idx, 1);
+        };
+
+        // 再生中の音があれば、その続きに並べる
+        const now = outCtx.currentTime;
+        if (playbackTime < now) playbackTime = now;
+
+        src.start(playbackTime);
+        playbackTime += audioBuffer.duration;
+      }
+      catch (e) {
+        console.error("再生エラー:", e);
+      }
+    }
+
+    // ============================
+    // Float32 → Int16
+    // ============================
+    function floatToPCM16(float32Array) {
+      const pcm16 = new Int16Array(float32Array.length);
+      for (let i = 0; i < float32Array.length; i++) {
+        let s = float32Array[i];
+        if (s > 1) s = 1;
+        if (s < -1) s = -1;
+        pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+      return pcm16;
+    }
+
+    // ============================
+    // ArrayBuffer → Base64
+    // ============================
+    function arrayBufferToBase64(buffer) {
+      let binary = "";
+      const bytes = new Uint8Array(buffer);
+      for (let i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i]);
+      }
+      return btoa(binary);
+    }
+
+  </script>
+</body>
+</html>
